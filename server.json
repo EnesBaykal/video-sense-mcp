@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.EnesBaykal/video-sense-mcp",
+  "title": "video-sense",
+  "description": "Eyes and ears for AI agents: token-budgeted frames, transcripts and storyboards for any video.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/EnesBaykal/video-sense-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "video-sense-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "VIDEO_SENSE_ALLOWED_DIRS", "description": "Restrict local files to these directories (os.pathsep separated)" },
+        { "name": "VIDEO_SENSE_CACHE_DIR", "description": "Cache directory" },
+        { "name": "GROQ_API_KEY", "description": "Optional: cloud Whisper for videos without captions", "isSecret": true },
+        { "name": "OPENAI_API_KEY", "description": "Optional: cloud Whisper fallback", "isSecret": true },
+        { "name": "GEMINI_API_KEY", "description": "Optional: Gemini engine for watch_video(engine='gemini')", "isSecret": true }
+      ]
+    }
+  ]
+}
