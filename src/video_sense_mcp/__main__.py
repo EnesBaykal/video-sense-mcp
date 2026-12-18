@@ -67,6 +67,7 @@ def doctor() -> int:
     settings = Settings.from_env()
     print(f"cache_dir: {settings.cache_dir}", file=out)
     print(f"allowed_dirs: {', '.join(map(str, settings.allowed_dirs)) or '(any)'}", file=out)
+    print(f"whisper_device: {settings.whisper_device} (model: {settings.whisper_model})", file=out)
     print("status: " + ("ready" if ok else "missing required dependencies"), file=out)
     return 0 if ok else 1
 

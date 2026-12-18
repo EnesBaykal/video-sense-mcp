@@ -23,6 +23,13 @@ def _flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_whisper_device(raw: str | None) -> str:
+    value = (raw or "auto").strip().lower()
+    if value not in {"auto", "cpu", "cuda"}:
+        raise ValueError(f"Invalid VIDEO_SENSE_WHISPER_DEVICE: {raw!r} (expected 'auto', 'cpu', or 'cuda')")
+    return value
+
+
 def _default_cache_dir() -> Path:
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
@@ -44,7 +51,10 @@ class Settings:
     allow_private_network: bool = False
     gemini_model: str = "gemini-2.5-flash"
     whisper_model: str = "small"
+    whisper_device: str = "auto"
     download_timeout: int = 900
+    model_download_timeout: int = 300
+    transcribe_timeout: int = 300
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -67,5 +77,8 @@ class Settings:
             allow_private_network=_flag("VIDEO_SENSE_ALLOW_PRIVATE_NETWORK"),
             gemini_model=env.get("VIDEO_SENSE_GEMINI_MODEL") or "gemini-2.5-flash",
             whisper_model=env.get("VIDEO_SENSE_WHISPER_MODEL") or "small",
+            whisper_device=_parse_whisper_device(env.get("VIDEO_SENSE_WHISPER_DEVICE")),
             download_timeout=int(env.get("VIDEO_SENSE_DOWNLOAD_TIMEOUT") or "900"),
+            model_download_timeout=int(env.get("VIDEO_SENSE_MODEL_DOWNLOAD_TIMEOUT") or "300"),
+            transcribe_timeout=int(env.get("VIDEO_SENSE_TRANSCRIBE_TIMEOUT") or "300"),
         )

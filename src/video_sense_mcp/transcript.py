@@ -11,7 +11,10 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
+import threading
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 SubtitleFormat = Literal["vtt", "srt", "json3"]
 TranscribeBackend = Literal["auto", "local", "cloud"]
+WhisperDevice = Literal["auto", "cpu", "cuda"]
+ProgressCallback = Callable[[str], Awaitable[None]]
 
 CLOUD_MAX_BYTES = 24 * 1024 * 1024
 CLOUD_CHUNK_SECONDS = 600
@@ -34,6 +39,8 @@ DEFAULT_OPENAI_MODEL = "whisper-1"
 DEFAULT_LOCAL_MODEL = "small"
 FFMPEG_AUDIO_TIMEOUT = 180.0
 CLOUD_HTTP_TIMEOUT = 120.0
+MODEL_DOWNLOAD_TIMEOUT = 300.0
+WHISPER_TRANSCRIBE_TIMEOUT = 300.0
 QUERY_CONTEXT_SECONDS = 30.0
 
 _TIMECODE_RE = re.compile(r"(?:(?P<h>\d{1,3}):)?(?P<m>\d{2}):(?P<s>\d{2})[.,](?P<ms>\d{1,3})")
@@ -177,7 +184,24 @@ _STOPWORDS = frozenset(
     }
 )
 
+_WHISPER_LOCK = threading.Lock()
 _WHISPER_MODELS: dict[tuple[str, str, str], Any] = {}
+_CUDA_FALLBACK_REASON: str | None = None
+
+_CUDA_ERROR_MARKERS = (
+    "cublas",
+    "cudnn",
+    "cudart",
+    "cuda",
+    "curand",
+    "cusolver",
+    "cusparse",
+    "nvrtc",
+    "nvcuda",
+    "no kernel image is available",
+    "winerror 126",
+    "cannot open shared object file",
+)
 
 
 def _parse_timecode(raw: str) -> float:
@@ -394,9 +418,114 @@ def has_backend() -> bool:
     return _faster_whisper_available() or _cloud_provider() is not None
 
 
-def _get_whisper_model(model_name: str, device: str, compute_type: str) -> Any:
+def _exception_chain_text(exc: BaseException) -> str:
+    parts: list[str] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        parts.append(f"{type(cur).__name__}: {cur}")
+        cur = cur.__cause__ or cur.__context__
+    return " | ".join(parts)
+
+
+def _is_cuda_error(exc: BaseException) -> bool:
+    lowered = _exception_chain_text(exc).lower()
+    if any(marker in lowered for marker in _CUDA_ERROR_MARKERS):
+        return True
+    return "float16" in lowered and "not support" in lowered
+
+
+def _resolve_whisper_device(raw: str | None = None) -> WhisperDevice:
+    source = raw if raw is not None else os.environ.get("VIDEO_SENSE_WHISPER_DEVICE")
+    value = (source or "auto").strip().lower()
+    if value not in {"auto", "cpu", "cuda"}:
+        raise VideoSenseError(f"Invalid VIDEO_SENSE_WHISPER_DEVICE={source!r}: expected 'auto', 'cpu', or 'cuda'.")
+    return value  # type: ignore[return-value]
+
+
+def _resolve_timeout(env_name: str, default: float) -> float:
+    raw = os.environ.get(env_name)
+    if not raw or not raw.strip():
+        return default
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise VideoSenseError(f"Invalid {env_name}={raw!r}: expected a positive number of seconds.") from exc
+    if val <= 0:
+        raise VideoSenseError(f"Invalid {env_name}={raw!r}: must be > 0.")
+    return val
+
+
+def _get_download_model_fn() -> Callable[..., str] | None:
+    fw_mod = sys.modules.get("faster_whisper")
+    if fw_mod is not None and not hasattr(fw_mod, "__path__"):
+        return getattr(fw_mod, "download_model", None)
+    try:
+        from faster_whisper.utils import download_model
+    except ImportError:
+        return None
+    return download_model
+
+
+async def _ensure_whisper_model(
+    model_name: str,
+    *,
+    download_timeout: float,
+    on_progress: ProgressCallback | None = None,
+) -> str:
+    if os.path.isdir(model_name):
+        return model_name
+    download_fn = _get_download_model_fn()
+    if download_fn is None:
+        return model_name
+
+    def _lookup_local() -> str | None:
+        try:
+            return str(download_fn(model_name, local_files_only=True))
+        except ValueError:
+            raise
+        except Exception:
+            return None
+
+    try:
+        local_path = await asyncio.to_thread(_lookup_local)
+    except ValueError as exc:
+        raise VideoSenseError(f"Invalid Whisper model {model_name!r}: {str(exc)[:300]}") from None
+
+    if local_path is not None:
+        return local_path
+
+    if on_progress is not None:
+        await on_progress(f"Downloading Whisper model ({model_name})")
+    try:
+        downloaded = await asyncio.wait_for(
+            asyncio.to_thread(download_fn, model_name),
+            timeout=download_timeout,
+        )
+    except asyncio.TimeoutError:
+        raise VideoSenseError(
+            f"Whisper model download ({model_name}) timed out after {download_timeout:.0f}s."
+        ) from None
+    except VideoSenseError:
+        raise
+    except Exception as exc:
+        raise VideoSenseError(
+            f"Whisper model download ({model_name}) failed ({type(exc).__name__}): {str(exc)[:300]}"
+        ) from None
+    return str(downloaded)
+
+
+def _get_whisper_model(
+    model_name: str,
+    device: str,
+    compute_type: str,
+    *,
+    model_path: str | None = None,
+) -> Any:
     key = (model_name, device, compute_type)
-    cached = _WHISPER_MODELS.get(key)
+    with _WHISPER_LOCK:
+        cached = _WHISPER_MODELS.get(key)
     if cached is not None:
         return cached
     try:
@@ -405,9 +534,26 @@ def _get_whisper_model(model_name: str, device: str, compute_type: str) -> Any:
         raise VideoSenseError(
             "Local transcription requires faster-whisper: pip install 'video-sense-mcp[whisper]'"
         ) from exc
-    model = WhisperModel(model_name, device=device, compute_type=compute_type)
-    _WHISPER_MODELS[key] = model
+    model = WhisperModel(model_path or model_name, device=device, compute_type=compute_type)
+    with _WHISPER_LOCK:
+        _WHISPER_MODELS[key] = model
     return model
+
+
+def _evict_whisper_model(model_name: str, device: str, compute_type: str) -> None:
+    with _WHISPER_LOCK:
+        _WHISPER_MODELS.pop((model_name, device, compute_type), None)
+
+
+def _record_cuda_fallback(reason: str) -> None:
+    global _CUDA_FALLBACK_REASON
+    with _WHISPER_LOCK:
+        if _CUDA_FALLBACK_REASON is None:
+            _CUDA_FALLBACK_REASON = reason
+            logger.warning(
+                "Whisper GPU/CUDA initialization failed (%s); falling back to CPU (compute_type=int8).",
+                reason,
+            )
 
 
 _NO_AUDIO_MARKERS = (
@@ -470,37 +616,123 @@ async def _decode_audio_pcm_f32le(audio: Path) -> bytes:
     return raw
 
 
-def _run_local_whisper_sync(pcm_f32le: bytes, language: str | None) -> TranscriptResult:
-    audio_array = _pcm_f32le_to_array(pcm_f32le)
-    if len(audio_array) == 0:
-        return TranscriptResult(segments=[], source="whisper-local", language=language)
-    model_name = os.environ.get("VIDEO_SENSE_WHISPER_MODEL") or DEFAULT_LOCAL_MODEL
-    device = os.environ.get("VIDEO_SENSE_WHISPER_DEVICE") or "auto"
-    compute_type = os.environ.get("VIDEO_SENSE_WHISPER_COMPUTE_TYPE") or "default"
-    try:
-        model = _get_whisper_model(model_name, device, compute_type)
-        raw_segments, info = model.transcribe(audio_array, language=language, vad_filter=True)
-        segments: list[TranscriptSegment] = []
-        for seg in raw_segments:
-            cleaned = _WHITESPACE_RE.sub(" ", str(seg.text)).strip()
-            if cleaned:
-                segments.append(TranscriptSegment(start=float(seg.start), end=float(seg.end), text=cleaned))
-    except VideoSenseError:
-        raise
-    except Exception as exc:
-        raise VideoSenseError(f"Local Whisper transcription failed ({type(exc).__name__}): {str(exc)[:300]}") from None
+def _run_whisper_once(
+    model_name: str,
+    model_path: str | None,
+    device: str,
+    compute_type: str,
+    audio_array: Any,
+    language: str | None,
+) -> TranscriptResult:
+    model = _get_whisper_model(model_name, device, compute_type, model_path=model_path)
+    raw_segments, info = model.transcribe(audio_array, language=language, vad_filter=True)
+    segments: list[TranscriptSegment] = []
+    for seg in raw_segments:
+        cleaned = _WHITESPACE_RE.sub(" ", str(seg.text)).strip()
+        if cleaned:
+            segments.append(TranscriptSegment(start=float(seg.start), end=float(seg.end), text=cleaned))
     detected_lang = getattr(info, "language", None) or language
     return TranscriptResult(segments=segments, source="whisper-local", language=detected_lang)
 
 
-async def _transcribe_local(audio: Path, language: str | None) -> TranscriptResult:
+def _run_local_whisper_sync(
+    pcm_f32le: bytes,
+    language: str | None,
+    *,
+    model_name: str | None = None,
+    model_path: str | None = None,
+) -> TranscriptResult:
+    audio_array = _pcm_f32le_to_array(pcm_f32le)
+    if len(audio_array) == 0:
+        return TranscriptResult(segments=[], source="whisper-local", language=language)
+    resolved_model = model_name or os.environ.get("VIDEO_SENSE_WHISPER_MODEL") or DEFAULT_LOCAL_MODEL
+    requested_device = _resolve_whisper_device()
+    env_compute = (os.environ.get("VIDEO_SENSE_WHISPER_COMPUTE_TYPE") or "").strip() or None
+
+    if requested_device == "cpu":
+        device = "cpu"
+        compute_type = env_compute or "int8"
+    elif requested_device == "auto":
+        with _WHISPER_LOCK:
+            already_fallen_back = _CUDA_FALLBACK_REASON is not None
+        if already_fallen_back:
+            device = "cpu"
+            compute_type = "int8" if env_compute in {None, "default"} else env_compute
+        else:
+            device = "auto"
+            compute_type = env_compute or "default"
+    else:
+        device = "cuda"
+        compute_type = env_compute or "default"
+
+    try:
+        return _run_whisper_once(resolved_model, model_path, device, compute_type, audio_array, language)
+    except VideoSenseError:
+        raise
+    except Exception as exc:
+        if requested_device == "auto" and device != "cpu" and _is_cuda_error(exc):
+            _evict_whisper_model(resolved_model, device, compute_type)
+            reason = f"{type(exc).__name__}: {str(exc)[:200]}"
+            _record_cuda_fallback(reason)
+            try:
+                return _run_whisper_once(resolved_model, model_path, "cpu", "int8", audio_array, language)
+            except VideoSenseError:
+                raise
+            except Exception as cpu_exc:
+                raise VideoSenseError(
+                    f"Local Whisper CPU fallback failed ({type(cpu_exc).__name__}): {str(cpu_exc)[:300]}"
+                ) from None
+        if requested_device == "cuda" and _is_cuda_error(exc):
+            _evict_whisper_model(resolved_model, device, compute_type)
+            raise VideoSenseError(
+                f"Local Whisper CUDA failed ({type(exc).__name__}: {str(exc)[:200]}). "
+                "Install CUDA 12 libraries (nvidia-cublas-cu12 / nvidia-cudnn-cu12) or set "
+                "VIDEO_SENSE_WHISPER_DEVICE=auto or cpu."
+            ) from None
+        raise VideoSenseError(f"Local Whisper transcription failed ({type(exc).__name__}): {str(exc)[:300]}") from None
+
+
+async def _transcribe_local(
+    audio: Path,
+    language: str | None,
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> TranscriptResult:
     if not _faster_whisper_available():
         raise VideoSenseError("Local transcription requires faster-whisper: pip install 'video-sense-mcp[whisper]'")
+    _resolve_whisper_device()
+    model_name = os.environ.get("VIDEO_SENSE_WHISPER_MODEL") or DEFAULT_LOCAL_MODEL
+    download_timeout = _resolve_timeout("VIDEO_SENSE_MODEL_DOWNLOAD_TIMEOUT", MODEL_DOWNLOAD_TIMEOUT)
+    transcribe_timeout = _resolve_timeout("VIDEO_SENSE_TRANSCRIBE_TIMEOUT", WHISPER_TRANSCRIBE_TIMEOUT)
+
+    if on_progress is not None:
+        await on_progress("Decoding audio")
     try:
         pcm = await _decode_audio_pcm_f32le(audio)
     except _NoAudioStreamError:
         return TranscriptResult(segments=[], source="none", language=None)
-    return await asyncio.to_thread(_run_local_whisper_sync, pcm, language)
+
+    model_path = await _ensure_whisper_model(
+        model_name,
+        download_timeout=download_timeout,
+        on_progress=on_progress,
+    )
+
+    if on_progress is not None:
+        await on_progress("Transcribing audio with Whisper")
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                _run_local_whisper_sync,
+                pcm,
+                language,
+                model_name=model_name,
+                model_path=model_path,
+            ),
+            timeout=transcribe_timeout,
+        )
+    except asyncio.TimeoutError:
+        raise VideoSenseError(f"Local Whisper transcription timed out after {transcribe_timeout:.0f}s.") from None
 
 
 def _cloud_provider() -> tuple[str, str, str, str] | None:
@@ -622,6 +854,7 @@ async def _transcribe_cloud(
     *,
     language: str | None = None,
     http_client: httpx.AsyncClient | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> TranscriptResult:
     provider = _cloud_provider()
     if provider is None:
@@ -690,11 +923,17 @@ async def _transcribe_cloud(
 
     async def execute(client: httpx.AsyncClient) -> None:
         if needs_chunking:
+            if on_progress is not None:
+                await on_progress(f"Chunking audio for cloud Whisper ({provider_name})")
             with tempfile.TemporaryDirectory(prefix="video_sense_audio_") as tmp:
                 chunks = await _chunk_audio_for_cloud(audio, Path(tmp))
-                for chunk_path, offset in chunks:
+                for idx, (chunk_path, offset) in enumerate(chunks, 1):
+                    if on_progress is not None:
+                        await on_progress(f"Transcribing audio chunk {idx}/{len(chunks)} ({provider_name})")
                     await post_chunk(client, chunk_path, offset)
         else:
+            if on_progress is not None:
+                await on_progress(f"Transcribing audio ({provider_name})")
             await post_chunk(client, audio, 0.0)
 
     try:
@@ -714,22 +953,23 @@ async def transcribe(
     *,
     language: str | None = None,
     backend: TranscribeBackend = "auto",
+    on_progress: ProgressCallback | None = None,
 ) -> TranscriptResult | None:
     """Transcribe an audio/video file using local faster-whisper or cloud Whisper."""
     if not audio.is_file():
         raise VideoSenseError(f"Audio file not found: {audio}")
 
     if backend == "local":
-        return await _transcribe_local(audio, language)
+        return await _transcribe_local(audio, language, on_progress=on_progress)
     if backend == "cloud":
-        return await _transcribe_cloud(audio, language=language)
+        return await _transcribe_cloud(audio, language=language, on_progress=on_progress)
     if backend != "auto":
         raise VideoSenseError(f"Unsupported transcription backend: {backend!r}")
 
     if _faster_whisper_available():
-        return await _transcribe_local(audio, language)
+        return await _transcribe_local(audio, language, on_progress=on_progress)
     if _cloud_provider() is not None:
-        return await _transcribe_cloud(audio, language=language)
+        return await _transcribe_cloud(audio, language=language, on_progress=on_progress)
     return None
 
 
