@@ -241,6 +241,8 @@ async def test_watch_video_emits_progress_notifications_and_heartbeats(
     out = await server.watch_video(path=str(sample_video), max_frames=3, ctx=FakeCtx())  # type: ignore[arg-type]
 
     assert any(getattr(block, "path", None) is not None for block in out)
+    values = [p for p, _, _ in events]
+    assert values == sorted(values)
     messages = [msg or "" for _, _, msg in events]
     assert any("Transcribing audio" in m for m in messages)
     assert any("Extracting frames" in m for m in messages)

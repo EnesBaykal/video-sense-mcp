@@ -148,6 +148,19 @@ async def _report_progress(
         log.debug("Failed to report MCP progress", exc_info=True)
 
 
+class _ProgressTracker:
+    def __init__(self, ctx: Context | None, start: float, end: float, message: str) -> None:
+        self._ctx = ctx
+        self.current = start
+        self.end = end
+        self.message = message
+
+    async def advance(self, message: str) -> None:
+        self.message = message
+        self.current = min(self.end, self.current + (self.end - self.current) * 0.25)
+        await _report_progress(self._ctx, self.current, 1.0, message)
+
+
 @contextlib.asynccontextmanager
 async def _progress_heartbeat(
     ctx: Context | None,
@@ -156,29 +169,26 @@ async def _progress_heartbeat(
     message: str,
     *,
     interval: float | None = None,
-) -> AsyncIterator[list[str]]:
-    """Emit an initial MCP progress notification and periodic heartbeats until the block exits."""
-    label = [message]
+) -> AsyncIterator[_ProgressTracker]:
+    """Emit an initial MCP progress notification and monotonic heartbeats until the block exits."""
+    tracker = _ProgressTracker(ctx, start, end, message)
     if ctx is None:
-        yield label
+        yield tracker
         return
     tick = PROGRESS_HEARTBEAT_SECONDS if interval is None else interval
-    await _report_progress(ctx, start, 1.0, label[0])
+    await _report_progress(ctx, tracker.current, 1.0, tracker.message)
     started_at = time.monotonic()
 
     async def _beat() -> None:
-        step = 0
-        span = max(0.0, end - start)
         while True:
             await asyncio.sleep(tick)
-            step += 1
             elapsed = int(time.monotonic() - started_at)
-            frac = span * (1.0 - 1.0 / (1.0 + step * 0.25))
-            await _report_progress(ctx, min(end, start + frac), 1.0, f"{label[0]} ({elapsed}s)")
+            tracker.current = min(end, tracker.current + (end - tracker.current) * 0.2)
+            await _report_progress(ctx, tracker.current, 1.0, f"{tracker.message} ({elapsed}s)")
 
     task = asyncio.create_task(_beat())
     try:
-        yield label
+        yield tracker
     finally:
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -224,16 +234,8 @@ async def _transcript(
             async with _progress_heartbeat(ctx, p_subs_end, p_dl_end, dl_msg):
                 fetch = sources.fetch_video if need_video else sources.fetch_audio
                 audio = await fetch(ref, settings())
-            async with _progress_heartbeat(ctx, p_dl_end, p_end, "Transcribing audio") as phase:
-                progress_cursor = p_dl_end
-
-                async def _on_transcribe_progress(msg: str) -> None:
-                    nonlocal progress_cursor
-                    phase[0] = msg
-                    progress_cursor = min(p_end, progress_cursor + (p_end - progress_cursor) * 0.25)
-                    await _report_progress(ctx, progress_cursor, 1.0, msg)
-
-                result = await transcript.transcribe(audio, language=lang, on_progress=_on_transcribe_progress)
+            async with _progress_heartbeat(ctx, p_dl_end, p_end, "Transcribing audio") as tracker:
+                result = await transcript.transcribe(audio, language=lang, on_progress=tracker.advance)
         if result is None:
             return TranscriptResult([], "none", None)
         cache.write_json(
