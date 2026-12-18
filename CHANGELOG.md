@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
 ### Fixed
 - Prevented `watch_video` and `get_transcript` hangs by enforcing `stdin=DEVNULL` (and `-nostdin` for `ffmpeg`) and kill-on-timeout cleanup across all subprocesses (`yt-dlp`, `ffmpeg`, `ffprobe`).
 - Added hard timeouts and clear error messages for local Whisper model downloads (`VIDEO_SENSE_MODEL_DOWNLOAD_TIMEOUT`, default `300` s) and local Whisper transcription (`VIDEO_SENSE_TRANSCRIBE_TIMEOUT`, default `300` s).
@@ -33,4 +35,5 @@ All notable changes to this project are documented here. The format follows
   untrusted-content fencing for everything that comes from a video.
 - `video-sense-mcp --doctor` self-check.
 
+[0.1.1]: https://github.com/EnesBaykal/video-sense-mcp/releases/tag/v0.1.1
 [0.1.0]: https://github.com/EnesBaykal/video-sense-mcp/releases/tag/v0.1.0
