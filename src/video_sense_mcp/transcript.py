@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
 import importlib.util
 import json
@@ -444,6 +445,7 @@ async def _decode_audio_pcm_f32le(audio: Path) -> bytes:
         raw, _ = await _run_cmd(
             [
                 ffmpeg_bin,
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel",
                 "error",
@@ -513,10 +515,20 @@ def _cloud_provider() -> tuple[str, str, str, str] | None:
     return None
 
 
+async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+
+
 async def _run_cmd(args: list[str], *, timeout: float) -> tuple[bytes, bytes]:
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -525,9 +537,11 @@ async def _run_cmd(args: list[str], *, timeout: float) -> tuple[bytes, bytes]:
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.communicate()
+        await _terminate_process(proc)
         raise VideoSenseError(f"{Path(args[0]).name} timed out after {timeout:.0f}s") from None
+    except asyncio.CancelledError:
+        await _terminate_process(proc)
+        raise
     if proc.returncode != 0:
         detail = stderr.decode("utf-8", errors="replace").strip()[-300:]
         raise VideoSenseError(f"{Path(args[0]).name} failed (exit {proc.returncode}): {detail}")
@@ -566,6 +580,7 @@ async def _chunk_audio_for_cloud(audio: Path, tmp_dir: Path) -> list[tuple[Path,
         await _run_cmd(
             [
                 ffmpeg_bin,
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel",
                 "error",

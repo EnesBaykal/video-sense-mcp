@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -82,6 +83,15 @@ def make_ref(url: str | None, path: str | None, settings: Settings, *, create: b
     return MediaRef(key=key, path=local, cache_dir=cache_dir)
 
 
+async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+
+
 class YtDlp:
     """Thin async wrapper around `python -m yt_dlp` with hardened default flags."""
 
@@ -109,6 +119,7 @@ class YtDlp:
         return args
 
     async def run(self, args: list[str], url: str, *, timeout: float | None = None) -> str:
+        effective_timeout = timeout or self.settings.download_timeout
         cmd = [sys.executable, "-m", "yt_dlp", *self.base_args(), *args, "--", url]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -117,11 +128,13 @@ class YtDlp:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout or self.settings.download_timeout)
+            out, err = await asyncio.wait_for(proc.communicate(), effective_timeout)
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            raise VideoSenseError("yt-dlp timed out.") from None
+            await _terminate_process(proc)
+            raise VideoSenseError(f"yt-dlp timed out after {effective_timeout:.0f}s.") from None
+        except asyncio.CancelledError:
+            await _terminate_process(proc)
+            raise
         if proc.returncode != 0:
             message = err.decode("utf-8", "replace").strip().splitlines()
             tail = " | ".join(line for line in message[-3:] if line)[:500]

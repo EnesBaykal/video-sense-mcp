@@ -38,7 +38,12 @@ def doctor() -> int:
         row(tool, bool(path), path or "not found: install ffmpeg (apt/brew/winget install ffmpeg)")
     try:
         version = subprocess.run(
-            [sys.executable, "-m", "yt_dlp", "--version"], capture_output=True, text=True, timeout=30, check=True
+            [sys.executable, "-m", "yt_dlp", "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
         ).stdout.strip()
         row("yt-dlp", True, version)
     except (subprocess.SubprocessError, OSError):
