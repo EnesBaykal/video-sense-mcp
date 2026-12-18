@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import logging
@@ -65,10 +66,20 @@ def _find_binary(name: str) -> str:
     return path
 
 
+async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+
+
 async def _run_subprocess(args: list[str], *, timeout: float) -> tuple[bytes, bytes]:
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -78,9 +89,11 @@ async def _run_subprocess(args: list[str], *, timeout: float) -> tuple[bytes, by
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.communicate()
+        await _terminate_process(proc)
         raise VideoSenseError(f"{Path(args[0]).name} timed out after {timeout:.0f}s") from None
+    except asyncio.CancelledError:
+        await _terminate_process(proc)
+        raise
 
     if proc.returncode != 0:
         detail = stderr.decode("utf-8", errors="replace").strip()[-300:]
@@ -273,6 +286,7 @@ async def _extract_single_frame(
 
         args = [
             ffmpeg_bin,
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -294,6 +308,7 @@ async def _extract_single_frame(
             fallback_ts = max(0.0, timestamp - 0.5)
             fallback_args = [
                 ffmpeg_bin,
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel",
                 "error",
@@ -336,6 +351,7 @@ async def _detect_scenes(
 
     args = [
         ffmpeg_bin,
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "info",

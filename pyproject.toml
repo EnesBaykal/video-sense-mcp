@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "video-sense-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Give AI agents eyes and ears for video: transcripts, token-budgeted frames and storyboards from YouTube, Instagram, TikTok or local files over MCP."
 readme = "README.md"
 requires-python = ">=3.10"

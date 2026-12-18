@@ -114,11 +114,16 @@ Nothing is sent to a cloud service unless you set a key **and** the call needs i
 | `VIDEO_SENSE_COOKIES_FROM_BROWSER` | off | e.g. `firefox` for videos that need a login. Opt-in only. |
 | `VIDEO_SENSE_ALLOW_PRIVATE_NETWORK` | off | Allow URLs on localhost / LAN. Cloud metadata addresses stay blocked. |
 | `VIDEO_SENSE_WHISPER_MODEL` | `small` | faster-whisper model size. |
+| `VIDEO_SENSE_WHISPER_DEVICE` | `auto` | Whisper device: `auto` (GPU with automatic CPU `int8` fallback), `cpu`, or `cuda`. |
+| `VIDEO_SENSE_MODEL_DOWNLOAD_TIMEOUT` | `300` | Timeout in seconds for downloading a local Whisper model. |
+| `VIDEO_SENSE_TRANSCRIBE_TIMEOUT` | `300` | Timeout in seconds for local Whisper transcription. |
 | `VIDEO_SENSE_CLOUD_WHISPER_MODEL` | provider default | Override the Groq/OpenAI transcription model. |
 | `VIDEO_SENSE_GEMINI_MODEL` | `gemini-2.5-flash` | Model for `engine="gemini"`. |
 | `GROQ_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | — | Optional cloud backends. |
 
 With Claude Code, pass variables with `-e`, e.g. `claude mcp add video-sense -e VIDEO_SENSE_ALLOWED_DIRS=$HOME/Videos -- uvx …`.
+
+> **Windows & local Whisper GPU tip:** No CUDA setup is required. With `VIDEO_SENSE_WHISPER_DEVICE=auto` (the default), if CUDA 12 runtime DLLs (such as `cublas64_12.dll` or cuDNN) are missing or GPU initialization fails, video-sense automatically falls back to CPU (`compute_type="int8"`). To force CPU directly, set `VIDEO_SENSE_WHISPER_DEVICE=cpu`. To enable NVIDIA GPU acceleration on Windows, either install the CUDA 12 runtime packages into the same environment (`pip install nvidia-cublas-cu12 nvidia-cudnn-cu12`, or pass `--with nvidia-cublas-cu12 --with nvidia-cudnn-cu12` to `uvx`) or install the [NVIDIA CUDA 12 Toolkit](https://developer.nvidia.com/cuda-downloads).
 
 ## Security
 
