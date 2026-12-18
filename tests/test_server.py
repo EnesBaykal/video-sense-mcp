@@ -192,3 +192,57 @@ async def test_stdio_transport_smoke(tmp_path: Path) -> None:
         result = await client.call_tool("video_info", {"url": "ftp://x"})
     assert "watch_video" in names
     assert "Error:" in result.content[0].text
+
+
+async def test_watch_video_returns_frames_when_transcript_fails_or_times_out(
+    sample_video: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from video_sense_mcp.models import VideoSenseError
+
+    async def failing_transcribe(*_: Any, **__: Any) -> None:
+        raise VideoSenseError("Local Whisper transcription timed out after 300s.")
+
+    monkeypatch.setattr(transcript, "transcribe", failing_transcribe)
+    async with Client(server.mcp) as client:
+        result = await client.call_tool("watch_video", {"path": str(sample_video), "max_frames": 4})
+
+    texts = _texts(result)
+    images = _images(result)
+    assert len(images) >= 1
+    assert not texts[0].startswith("Error:")
+    assert any("transcript unavailable: Local Whisper transcription timed out after 300s." in t for t in texts)
+
+
+async def test_watch_video_emits_progress_notifications_and_heartbeats(
+    sample_video: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    events: list[tuple[float, float | None, str | None]] = []
+
+    class FakeCtx:
+        async def report_progress(
+            self, progress: float, total: float | None = None, message: str | None = None
+        ) -> None:
+            events.append((progress, total, message))
+
+    async def slow_transcribe(audio: Path, **kwargs: Any) -> TranscriptResult:
+        on_progress = kwargs.get("on_progress")
+        if on_progress is not None:
+            await on_progress("Decoding audio")
+            await on_progress("Transcribing audio with Whisper")
+        await asyncio.sleep(0.08)
+        return TranscriptResult([TranscriptSegment(0.5, 2.5, "Progress test line")], "whisper-local", "en")
+
+    monkeypatch.setattr(server, "PROGRESS_HEARTBEAT_SECONDS", 0.02)
+    monkeypatch.setattr(transcript, "transcribe", slow_transcribe)
+    out = await server.watch_video(path=str(sample_video), max_frames=3, ctx=FakeCtx())  # type: ignore[arg-type]
+
+    assert any(getattr(block, "path", None) is not None for block in out)
+    messages = [msg or "" for _, _, msg in events]
+    assert any("Transcribing audio" in m for m in messages)
+    assert any("Extracting frames" in m for m in messages)
+    assert any("Storyboard ready" in m for m in messages)
+    assert any("(0s)" in m for m in messages)

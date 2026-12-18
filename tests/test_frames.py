@@ -258,3 +258,40 @@ def test_parse_timestamp_accepts_valid_formats() -> None:
     assert parse_timestamp("2:10") == 130.0
     assert parse_timestamp("1:02:10.5") == pytest.approx(3730.5)
     assert math.isfinite(parse_timestamp("0:00") or 0.0)
+
+
+async def test_run_subprocess_timeout_kills_process_and_uses_devnull(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    captured_kwargs: dict[str, Any] = {}
+
+    class HangingProc:
+        returncode: int | None = None
+        killed = False
+        waited = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.sleep(10)
+            return b"", b""
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            self.waited = True
+            return -9
+
+    proc = HangingProc()
+
+    async def fake_exec(*_args: Any, **kwargs: Any) -> HangingProc:
+        captured_kwargs.update(kwargs)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(VideoSenseError, match="ffmpeg timed out"):
+        await frames._run_subprocess(["ffmpeg", "-i", "in.mp4"], timeout=0.05)
+
+    assert captured_kwargs.get("stdin") == asyncio.subprocess.DEVNULL
+    assert proc.killed is True
+    assert proc.waited is True

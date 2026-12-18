@@ -299,3 +299,233 @@ async def test_transcribe_cloud_error_does_not_leak_api_key(
             await transcript._transcribe_cloud(sample_audio, http_client=client)
     assert "HTTP 401" in str(exc_info.value)
     assert dummy_val not in str(exc_info.value)
+
+
+async def test_run_cmd_timeout_kills_process_and_uses_devnull(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    captured_kwargs: dict[str, Any] = {}
+
+    class HangingProc:
+        returncode: int | None = None
+        killed = False
+        waited = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.sleep(10)
+            return b"", b""
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            self.waited = True
+            return -9
+
+    proc = HangingProc()
+
+    async def fake_exec(*_args: Any, **kwargs: Any) -> HangingProc:
+        captured_kwargs.update(kwargs)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(VideoSenseError, match="ffmpeg timed out"):
+        await transcript._run_cmd(["ffmpeg", "-i", "in.mp3"], timeout=0.05)
+
+    assert captured_kwargs.get("stdin") == asyncio.subprocess.DEVNULL
+    assert proc.killed is True
+    assert proc.waited is True
+
+
+async def test_transcribe_local_cuda_dll_missing_falls_back_to_cpu_int8_and_logs_once(
+    sample_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    class FakeSeg:
+        def __init__(self, start: float, end: float, text: str) -> None:
+            self.start = start
+            self.end = end
+            self.text = text
+
+    class FakeInfo:
+        language = "en"
+
+    init_calls: list[tuple[str, str]] = []
+
+    class CudaMissingModel:
+        def __init__(self, _model_name: str, device: str = "auto", compute_type: str = "default") -> None:
+            init_calls.append((device, compute_type))
+            if device != "cpu":
+                raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+
+        def transcribe(self, _audio: Any, language: str | None = None, vad_filter: bool = True) -> Any:
+            return iter([FakeSeg(0.0, 2.0, "Fallback CPU transcript")]), FakeInfo()
+
+    fake_mod = types.ModuleType("faster_whisper")
+    fake_mod.WhisperModel = CudaMissingModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_mod)
+    monkeypatch.setattr(transcript, "_faster_whisper_available", lambda: True)
+    monkeypatch.setattr(transcript, "_pcm_f32le_to_array", lambda _raw: [0.1, 0.2])
+    monkeypatch.delenv("VIDEO_SENSE_WHISPER_DEVICE", raising=False)
+    monkeypatch.delenv("VIDEO_SENSE_WHISPER_COMPUTE_TYPE", raising=False)
+    monkeypatch.setattr(transcript, "_CUDA_FALLBACK_REASON", None)
+    transcript._WHISPER_MODELS.clear()
+
+    with caplog.at_level(logging.WARNING, logger="video_sense_mcp.transcript"):
+        first = await transcript.transcribe(sample_audio, backend="local")
+        second = await transcript.transcribe(sample_audio, backend="local")
+
+    assert first is not None and [s.text for s in first.segments] == ["Fallback CPU transcript"]
+    assert second is not None and [s.text for s in second.segments] == ["Fallback CPU transcript"]
+    assert init_calls == [("auto", "default"), ("cpu", "int8")]
+    fallback_warnings = [r for r in caplog.records if "falling back to CPU" in r.getMessage()]
+    assert len(fallback_warnings) == 1
+    assert "cublas64_12.dll" in fallback_warnings[0].getMessage()
+    transcript._WHISPER_MODELS.clear()
+
+
+async def test_transcribe_local_cuda_failure_during_iteration_falls_back_to_cpu(
+    sample_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeSeg:
+        def __init__(self, start: float, end: float, text: str) -> None:
+            self.start = start
+            self.end = end
+            self.text = text
+
+    class FakeInfo:
+        language = "en"
+
+    init_calls: list[tuple[str, str]] = []
+
+    class LazyCudaFailModel:
+        def __init__(self, _model_name: str, device: str = "auto", compute_type: str = "default") -> None:
+            init_calls.append((device, compute_type))
+            self.device = device
+
+        def transcribe(self, _audio: Any, language: str | None = None, vad_filter: bool = True) -> Any:
+            if self.device != "cpu":
+
+                def failing_gen() -> Any:
+                    raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+                    yield  # pragma: no cover
+
+                return failing_gen(), FakeInfo()
+            return iter([FakeSeg(0.0, 1.5, "Recovered after lazy cuBLAS error")]), FakeInfo()
+
+    fake_mod = types.ModuleType("faster_whisper")
+    fake_mod.WhisperModel = LazyCudaFailModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_mod)
+    monkeypatch.setattr(transcript, "_faster_whisper_available", lambda: True)
+    monkeypatch.setattr(transcript, "_pcm_f32le_to_array", lambda _raw: [0.1, 0.2])
+    monkeypatch.delenv("VIDEO_SENSE_WHISPER_DEVICE", raising=False)
+    monkeypatch.setattr(transcript, "_CUDA_FALLBACK_REASON", None)
+    transcript._WHISPER_MODELS.clear()
+
+    res = await transcript.transcribe(sample_audio, backend="local")
+    assert res is not None
+    assert [s.text for s in res.segments] == ["Recovered after lazy cuBLAS error"]
+    assert init_calls == [("auto", "default"), ("cpu", "int8")]
+    assert ("small", "auto", "default") not in transcript._WHISPER_MODELS
+    transcript._WHISPER_MODELS.clear()
+
+
+async def test_whisper_device_env_var_cpu_cuda_and_invalid(
+    sample_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeSeg:
+        start = 0.0
+        end = 1.0
+        text = "forced cpu ok"
+
+    class FakeInfo:
+        language = "en"
+
+    init_calls: list[tuple[str, str]] = []
+
+    class DeviceCheckingModel:
+        def __init__(self, _model_name: str, device: str = "auto", compute_type: str = "default") -> None:
+            init_calls.append((device, compute_type))
+            if device == "cuda":
+                raise RuntimeError("Library cudnn_ops64_9.dll is not found")
+
+        def transcribe(self, _audio: Any, language: str | None = None, vad_filter: bool = True) -> Any:
+            return iter([FakeSeg()]), FakeInfo()
+
+    fake_mod = types.ModuleType("faster_whisper")
+    fake_mod.WhisperModel = DeviceCheckingModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_mod)
+    monkeypatch.setattr(transcript, "_faster_whisper_available", lambda: True)
+    monkeypatch.setattr(transcript, "_pcm_f32le_to_array", lambda _raw: [0.1, 0.2])
+    monkeypatch.setattr(transcript, "_CUDA_FALLBACK_REASON", None)
+    transcript._WHISPER_MODELS.clear()
+
+    monkeypatch.setenv("VIDEO_SENSE_WHISPER_DEVICE", "cpu")
+    res = await transcript.transcribe(sample_audio, backend="local")
+    assert res is not None and [s.text for s in res.segments] == ["forced cpu ok"]
+    assert init_calls == [("cpu", "int8")]
+
+    monkeypatch.setenv("VIDEO_SENSE_WHISPER_DEVICE", "cuda")
+    with pytest.raises(VideoSenseError, match="Local Whisper CUDA failed"):
+        await transcript.transcribe(sample_audio, backend="local")
+
+    monkeypatch.setenv("VIDEO_SENSE_WHISPER_DEVICE", "tpu")
+    with pytest.raises(VideoSenseError, match="Invalid VIDEO_SENSE_WHISPER_DEVICE"):
+        await transcript.transcribe(sample_audio, backend="local")
+    transcript._WHISPER_MODELS.clear()
+
+
+async def test_model_download_timeout_raises_clear_error(
+    sample_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    def slow_download(model_name: str, *, local_files_only: bool = False) -> str:
+        if local_files_only:
+            raise FileNotFoundError("not cached")
+        time.sleep(0.5)
+        return "/tmp/never"
+
+    fake_mod = types.ModuleType("faster_whisper")
+    fake_mod.download_model = slow_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_mod)
+    monkeypatch.setattr(transcript, "_faster_whisper_available", lambda: True)
+    monkeypatch.setenv("VIDEO_SENSE_MODEL_DOWNLOAD_TIMEOUT", "0.05")
+
+    with pytest.raises(VideoSenseError, match=r"Whisper model download .* timed out"):
+        await transcript.transcribe(sample_audio, backend="local")
+
+
+async def test_transcribe_local_timeout_raises_clear_error(
+    sample_audio: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    class SlowModel:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def transcribe(self, *_args: Any, **_kwargs: Any) -> Any:
+            time.sleep(0.5)
+            return iter([]), types.SimpleNamespace(language="en")
+
+    fake_mod = types.ModuleType("faster_whisper")
+    fake_mod.WhisperModel = SlowModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_mod)
+    monkeypatch.setattr(transcript, "_faster_whisper_available", lambda: True)
+    monkeypatch.setattr(transcript, "_pcm_f32le_to_array", lambda _raw: [0.1, 0.2])
+    monkeypatch.setattr(transcript, "_CUDA_FALLBACK_REASON", None)
+    monkeypatch.setenv("VIDEO_SENSE_TRANSCRIBE_TIMEOUT", "0.05")
+    transcript._WHISPER_MODELS.clear()
+
+    with pytest.raises(VideoSenseError, match="Local Whisper transcription timed out"):
+        await transcript.transcribe(sample_audio, backend="local")
+    transcript._WHISPER_MODELS.clear()

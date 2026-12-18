@@ -80,3 +80,45 @@ def test_caption_choice_prefers_manual_then_requested_then_original() -> None:
     en_orig = {"language": "en", "subtitles": {"en": [{}]}, "automatic_captions": {"en-orig": [{}], "tr": [{}]}}
     assert choose_caption_language(en_orig, "tr") == ("tr", True)
     assert choose_caption_language(en_orig, "ja") is None
+
+
+async def test_ytdlp_timeout_kills_process_and_uses_devnull(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from typing import Any
+
+    captured_kwargs: dict[str, Any] = {}
+
+    class HangingProc:
+        returncode: int | None = None
+        killed = False
+        waited = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.sleep(10)
+            return b"", b""
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            self.waited = True
+            return -9
+
+    proc = HangingProc()
+
+    async def fake_exec(*_args: Any, **kwargs: Any) -> HangingProc:
+        captured_kwargs.update(kwargs)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    ytdlp = YtDlp(Settings(cache_dir=tmp_path, download_timeout=5))
+    with pytest.raises(VideoSenseError, match="yt-dlp timed out"):
+        await ytdlp.run(["--dump-single-json"], "https://example.com/v", timeout=0.05)
+
+    assert captured_kwargs.get("stdin") == asyncio.subprocess.DEVNULL
+    assert proc.killed is True
+    assert proc.waited is True
