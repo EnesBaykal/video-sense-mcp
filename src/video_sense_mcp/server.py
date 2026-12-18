@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
+import time
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 
 from mcp.server.mcpserver import Context, Image, MCPServer
@@ -38,6 +41,7 @@ INSTRUCTIONS = (
 MAX_FRAMES_CAP = 40
 MAX_RESOLUTION = 1568
 MIN_RESOLUTION = 160
+PROGRESS_HEARTBEAT_SECONDS = 5.0
 _LANG_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 mcp = MCPServer("video-sense", instructions=INSTRUCTIONS, version=__version__)
@@ -130,12 +134,73 @@ def _render_info(info: VideoInfo) -> str:
     return out
 
 
+async def _report_progress(
+    ctx: Context | None,
+    progress: float,
+    total: float = 1.0,
+    message: str | None = None,
+) -> None:
+    if ctx is None:
+        return
+    try:
+        await ctx.report_progress(progress, total, message)
+    except Exception:
+        log.debug("Failed to report MCP progress", exc_info=True)
+
+
+@contextlib.asynccontextmanager
+async def _progress_heartbeat(
+    ctx: Context | None,
+    start: float,
+    end: float,
+    message: str,
+    *,
+    interval: float | None = None,
+) -> AsyncIterator[list[str]]:
+    """Emit an initial MCP progress notification and periodic heartbeats until the block exits."""
+    label = [message]
+    if ctx is None:
+        yield label
+        return
+    tick = PROGRESS_HEARTBEAT_SECONDS if interval is None else interval
+    await _report_progress(ctx, start, 1.0, label[0])
+    started_at = time.monotonic()
+
+    async def _beat() -> None:
+        step = 0
+        span = max(0.0, end - start)
+        while True:
+            await asyncio.sleep(tick)
+            step += 1
+            elapsed = int(time.monotonic() - started_at)
+            frac = span * (1.0 - 1.0 / (1.0 + step * 0.25))
+            await _report_progress(ctx, min(end, start + frac), 1.0, f"{label[0]} ({elapsed}s)")
+
+    task = asyncio.create_task(_beat())
+    try:
+        yield label
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 async def _transcript(
-    ref: MediaRef, lang: str | None, ctx: Context | None = None, *, need_video: bool = False
+    ref: MediaRef,
+    lang: str | None,
+    ctx: Context | None = None,
+    *,
+    need_video: bool = False,
+    progress_range: tuple[float, float] = (0.1, 0.9),
 ) -> TranscriptResult:
     lang = _validate_lang(lang)
     tag = lang or "auto"
     target = ref.cache_dir / f"transcript.{tag}.json"
+    p_start, p_end = progress_range
+    p_span = max(0.0, p_end - p_start)
+    p_subs_end = p_start + p_span * 0.15
+    p_dl_end = p_start + p_span * 0.45
+
     async with cache.lock(f"{ref.key}:transcript:{tag}"):
         cached = cache.read_json(target)
         if cached:
@@ -145,7 +210,8 @@ async def _transcript(
                 language=cached.get("language"),
             )
         result: TranscriptResult | None = None
-        subs = await sources.fetch_subtitles(ref, settings(), lang)
+        async with _progress_heartbeat(ctx, p_start, p_subs_end, "Checking captions"):
+            subs = await sources.fetch_subtitles(ref, settings(), lang)
         if subs:
             text, fmt, language, is_auto = subs
             segments = transcript.parse_subtitles(text, fmt)  # type: ignore[arg-type]
@@ -154,11 +220,20 @@ async def _transcript(
         if result is None:
             if ref.url is not None and not transcript.has_backend():
                 return TranscriptResult([], "none", None)
-            if ctx:
-                await ctx.report_progress(0.3, 1.0, "No captions; transcribing audio")
-            fetch = sources.fetch_video if need_video else sources.fetch_audio
-            audio = await fetch(ref, settings())
-            result = await transcript.transcribe(audio, language=lang)
+            dl_msg = "Downloading video for transcription" if need_video else "Downloading audio for transcription"
+            async with _progress_heartbeat(ctx, p_subs_end, p_dl_end, dl_msg):
+                fetch = sources.fetch_video if need_video else sources.fetch_audio
+                audio = await fetch(ref, settings())
+            async with _progress_heartbeat(ctx, p_dl_end, p_end, "Transcribing audio") as phase:
+                progress_cursor = p_dl_end
+
+                async def _on_transcribe_progress(msg: str) -> None:
+                    nonlocal progress_cursor
+                    phase[0] = msg
+                    progress_cursor = min(p_end, progress_cursor + (p_end - progress_cursor) * 0.25)
+                    await _report_progress(ctx, progress_cursor, 1.0, msg)
+
+                result = await transcript.transcribe(audio, language=lang, on_progress=_on_transcribe_progress)
         if result is None:
             return TranscriptResult([], "none", None)
         cache.write_json(
@@ -268,7 +343,8 @@ async def get_transcript(
         max_chars = _clamp(max_chars, 500, 200000, "max_chars")
         if ref.path is not None:
             await _info(ref)
-        result = await _transcript(ref, lang, ctx)
+        result = await _transcript(ref, lang, ctx, progress_range=(0.05, 0.95))
+        await _report_progress(ctx, 1.0, 1.0, "Transcript ready")
         if not result.segments:
             return _empty_transcript_hint(result)
         picked, truncated, next_start = transcript.select_segments(
@@ -314,26 +390,26 @@ async def get_frames(
         max_frames = _clamp(max_frames, 1, MAX_FRAMES_CAP, "max_frames")
         resolution = _clamp(resolution, MIN_RESOLUTION, MAX_RESOLUTION, "resolution")
         max_image_tokens = _clamp(max_image_tokens, 200, 200000, "max_image_tokens")
-        if ctx:
-            await ctx.report_progress(0.1, 1.0, "Fetching video")
-        video = await sources.fetch_video(ref, settings())
+        async with _progress_heartbeat(ctx, 0.05, 0.55, "Fetching video"):
+            video = await sources.fetch_video(ref, settings())
+        await _report_progress(ctx, 0.58, 1.0, "Probing video")
         probe = await frames.probe(video)
         if probe.duration > settings().max_duration:
             raise VideoSenseError(f"Video is {int(probe.duration)} s long; limit is {settings().max_duration} s.")
-        if ctx:
-            await ctx.report_progress(0.6, 1.0, "Extracting frames")
-        items = await frames.extract_frames(
-            video,
-            ref.cache_dir / "frames",
-            probe,
-            mode=mode,
-            timestamps=stamps,
-            start=s,
-            end=e,
-            max_frames=max_frames,
-            resolution=resolution,
-            max_image_tokens=max_image_tokens,
-        )
+        async with _progress_heartbeat(ctx, 0.60, 0.95, "Extracting frames"):
+            items = await frames.extract_frames(
+                video,
+                ref.cache_dir / "frames",
+                probe,
+                mode=mode,
+                timestamps=stamps,
+                start=s,
+                end=e,
+                max_frames=max_frames,
+                resolution=resolution,
+                max_image_tokens=max_image_tokens,
+            )
+        await _report_progress(ctx, 1.0, 1.0, "Frames ready")
         total = sum(i.estimated_tokens for i in items)
         head = f"{len(items)} frames from a {format_timestamp(probe.duration)} video; estimated_image_tokens: {total}"
         return [head, *_frame_blocks(items, return_mode)]
@@ -396,56 +472,67 @@ async def watch_video(
         resolution = _clamp(resolution, MIN_RESOLUTION, MAX_RESOLUTION, "resolution")
         max_image_tokens = _clamp(max_image_tokens, 200, 200000, "max_image_tokens")
         max_chars = _clamp(max_chars, 500, 200000, "max_chars")
-        info = await _info(ref)
+        lang = _validate_lang(lang)
+        async with _progress_heartbeat(ctx, 0.02, 0.10, "Fetching video metadata"):
+            info = await _info(ref)
         out: list[Any] = [_render_info(info)]
 
         if engine == "gemini":
             from .engines import gemini
 
             yt = sources.youtube_id(ref.url) if ref.url else None
-            answer = await gemini.ask_gemini(
-                question or "Describe this video in detail: what is shown and what is said, with timestamps.",
-                youtube_url=f"https://www.youtube.com/watch?v={yt}" if yt else None,
-                get_video=lambda: sources.fetch_video(ref, settings()),
-                start=s,
-                end=e,
-                cache_dir=ref.cache_dir,
-                model=settings().gemini_model,
-            )
+            async with _progress_heartbeat(ctx, 0.10, 0.95, "Analyzing video with Gemini"):
+                answer = await gemini.ask_gemini(
+                    question or "Describe this video in detail: what is shown and what is said, with timestamps.",
+                    youtube_url=f"https://www.youtube.com/watch?v={yt}" if yt else None,
+                    get_video=lambda: sources.fetch_video(ref, settings()),
+                    start=s,
+                    end=e,
+                    cache_dir=ref.cache_dir,
+                    model=settings().gemini_model,
+                )
+            await _report_progress(ctx, 1.0, 1.0, "Analysis ready")
             out.append("Gemini analysis (model output based on untrusted video content):")
             out.append(fence("gemini-analysis", answer))
             return out
 
-        if ctx:
-            await ctx.report_progress(0.1, 1.0, "Loading transcript")
-        tr = await _transcript(ref, lang, ctx, need_video=True)
+        transcript_error: str | None = None
+        try:
+            tr = await _transcript(ref, lang, ctx, need_video=True, progress_range=(0.10, 0.45))
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, VideoSenseError) else f"{type(exc).__name__}: {str(exc)[:300]}"
+            log.warning("Transcript unavailable for %s: %s", ref.key, reason)
+            transcript_error = reason
+            tr = TranscriptResult([], "none", None)
+
         segs, truncated, next_start = transcript.select_segments(tr.segments, start=s, end=e, max_chars=max_chars)
         pinned = transcript.keyword_timestamps(segs, question, max(1, max_frames // 2)) if question else []
-        if ctx:
-            await ctx.report_progress(0.4, 1.0, "Fetching video")
-        video = await sources.fetch_video(ref, settings())
+        async with _progress_heartbeat(ctx, 0.50, 0.70, "Fetching video"):
+            video = await sources.fetch_video(ref, settings())
         probe = await frames.probe(video)
         if probe.duration > settings().max_duration:
             raise VideoSenseError(f"Video is {int(probe.duration)} s long; limit is {settings().max_duration} s.")
-        if ctx:
-            await ctx.report_progress(0.7, 1.0, "Extracting frames")
-        items = await frames.extract_frames(
-            video,
-            ref.cache_dir / "frames",
-            probe,
-            mode="auto",
-            pinned=pinned,
-            start=s,
-            end=e,
-            max_frames=max_frames,
-            resolution=resolution,
-            max_image_tokens=max_image_tokens,
-        )
+        async with _progress_heartbeat(ctx, 0.70, 0.95, "Extracting frames"):
+            items = await frames.extract_frames(
+                video,
+                ref.cache_dir / "frames",
+                probe,
+                mode="auto",
+                pinned=pinned,
+                start=s,
+                end=e,
+                max_frames=max_frames,
+                resolution=resolution,
+                max_image_tokens=max_image_tokens,
+            )
+        await _report_progress(ctx, 1.0, 1.0, "Storyboard ready")
         total = sum(i.estimated_tokens for i in items)
         summary = f"storyboard: {len(items)} frames, estimated_image_tokens: {total}; transcript source: {tr.source}"
         if truncated and next_start is not None:
             summary += f"; transcript truncated (continue with get_transcript start={next_start:.2f})"
-        if not tr.segments:
+        if transcript_error is not None:
+            summary += f"\ntranscript unavailable: {transcript_error}"
+        elif not tr.segments:
             summary += "\n" + _empty_transcript_hint(tr)
         if question:
             kept = sum(1 for i in items if i.reason == "question")
